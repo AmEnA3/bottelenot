@@ -13,17 +13,56 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
 }
 
+# Keywords to filter announcements - only posts containing these Arabic words are considered announcements
+ANNOUNCEMENT_KEYWORDS = ["إعلان", "اعلان"]
+
+
+def get_pdf_from_post(post_url: str) -> Optional[str]:
+    """Extract PDF link from announcement page.
+    
+    Only extracts links that end with .pdf
+    
+    Args:
+        post_url: URL of the announcement page
+        
+    Returns:
+        PDF URL or None if not found
+    """
+    try:
+        logger.info("Fetching PDF from post: %s", post_url)
+        response = requests.get(post_url, headers=HEADERS, timeout=15)
+        response.raise_for_status()
+        response.encoding = "utf-8"
+        
+        soup = BeautifulSoup(response.text, "html.parser")
+        
+        # Find all links that end with .pdf
+        for link in soup.find_all("a", href=True):
+            href = link.get("href", "")
+            if href and href.endswith(".pdf"):
+                # Convert relative URL to absolute
+                pdf_url = urljoin(post_url, href)
+                logger.info("Found PDF: %s", pdf_url)
+                return pdf_url
+        
+        logger.debug("No PDF found in post: %s", post_url)
+        return None
+        
+    except Exception as e:
+        logger.error("Error fetching PDF from post %s: %s", post_url, e)
+        return None
+
 
 def fetch_announcements(url: str, max_items: int = 4) -> List[Dict]:
-    """Fetch announcements from a faculty page.
-
+    """Fetch latest announcements from a faculty page.
+    
     Args:
-        url: The faculty announcement page URL
+        url: Faculty page URL
         max_items: Maximum number of announcements to return (default 4)
-
+        
     Returns:
-        List of dicts with keys: 'title', 'link', 'date'
-        Returns empty list on error.
+        List of dicts with keys: 'title', 'date', 'pdf'
+        Note: Does NOT include webpage link
     """
     if not url:
         logger.warning("Empty URL provided to fetch_announcements")
@@ -31,9 +70,9 @@ def fetch_announcements(url: str, max_items: int = 4) -> List[Dict]:
 
     try:
         logger.info("Fetching announcements from %s", url)
-        resp = requests.get(url, headers=HEADERS, timeout=15)
+        resp = requests.get(url, headers=HEADERS, timeout=30)
         resp.raise_for_status()
-        resp.encoding = "utf-8"  # Ensure proper encoding for Arabic text
+        resp.encoding = "utf-8"
     except requests.exceptions.Timeout:
         logger.error("Timeout fetching %s", url)
         return []
@@ -48,64 +87,93 @@ def fetch_announcements(url: str, max_items: int = 4) -> List[Dict]:
         return []
 
     announcements = parse_announcements(resp.text, base_url=url)
-    logger.info("Parsed %d announcements from %s", len(announcements), url)
-    return announcements[:max_items]
+    
+    # Extract PDF for each announcement
+    results = []
+    for ann in announcements[:max_items]:
+        post_link = ann.get("link")
+        pdf_link = None
+        if post_link:
+            pdf_link = get_pdf_from_post(post_link)
+        
+        # Create result with only title, date, and pdf (no webpage link)
+        result = {
+            "title": ann.get("title", ""),
+            "date": ann.get("date"),
+            "pdf": pdf_link if pdf_link else "❌ No PDF available"
+        }
+        results.append(result)
+    
+    logger.info("Parsed %d announcements with PDFs from %s", len(results), url)
+    return results
 
 
 def parse_announcements(html: str, base_url: str = "") -> List[Dict]:
-    """Parse announcements from HTML.
-
-    Returns list of dicts with 'title', 'link', 'date' keys.
-    Extracts announcements from common blog/news page structures.
+    """استخراج الإعلانات من HTML.
+    
+    يبحث عن روابط <a> التي تحتوي على كلمات "اعلان" أو "إعلان" في النص.
+    
+    Returns:
+        قائمة من القواميس تحتوي على: 'title', 'link', 'date'
     """
     soup = BeautifulSoup(html, "lxml")
     announcements = []
 
-    # Common selectors for news/announcement items
-    # Try to find article containers, post items, or news blocks
-    selectors = [
-        "article",  # semantic HTML5
-        ".post",  # common class name
-        ".news-item",
-        ".announcement",
-        ".actualite",
-        "[role='article']",  # ARIA role
-        ".item",  # generic item
-    ]
-
-    for selector in selectors:
+    # البحث عن جميع روابط <a> التي تحتوي على كلمات الإعلان
+    all_links = soup.find_all("a", href=True)
+    
+    for link in all_links:
         try:
-            items = soup.select(selector)
-            if items:
-                logger.debug(f"Found {len(items)} items with selector: {selector}")
-                for item in items:
-                    ann = extract_announcement_from_item(item, base_url)
-                    if ann and ann["title"]:
-                        announcements.append(ann)
+            title = link.get_text(strip=True)
+            
+            # تخطي إذا كان العنوان قصيراً أو لا يحتوي على كلمات الإعلان
+            if len(title) < 5 or not any(keyword in title for keyword in ANNOUNCEMENT_KEYWORDS):
+                continue
+            
+            # الحصول على الرابط
+            href = link.get("href", "")
+            if not href:
+                continue
+            
+            # تحويل الرابط النسبي إلى مطلق
+            if href.startswith("http"):
+                full_url = href
+            else:
+                full_url = urljoin(base_url, href)
+            
+            # تخطي الروابط غير الصالحة
+            if not full_url.startswith("http"):
+                continue
+            if "mailto:" in full_url or "tel:" in full_url:
+                continue
+            
+            # البحث عن التاريخ في العناصر المجاورة
+            date_text = None
+            parent = link.find_parent()
+            if parent:
+                date_text = extract_date(parent)
+            
+            announcements.append({
+                "title": title,
+                "link": full_url,
+                "date": date_text
+            })
+            logger.debug("Found announcement: %s", title[:50])
+            
         except Exception as e:
-            logger.debug(f"Error with selector {selector}: {e}")
+            logger.debug("Error processing link: %s", e)
             continue
 
-    # If no items found with selectors, fallback: look for all links
-    if not announcements:
-        logger.debug("No items found with selectors, trying fallback: all links")
-        for link in soup.find_all("a", limit=20):  # limit to avoid spam
-            title = link.get_text(strip=True)
-            if len(title) > 10:  # filter out short/junk links
-                href = link.get("href", "")
-                href = urljoin(base_url, href) if href else None
-                if href and href.startswith("http"):
-                    announcements.append({"title": title, "link": href, "date": None})
-
-    # Remove duplicates while preserving order
+    # إزالة التكرارات مع الحفاظ على الترتيب
     seen = set()
     unique = []
     for ann in announcements:
-        key = ann["title"]
+        key = ann["title"].strip().lower()
         if key not in seen:
             seen.add(key)
             unique.append(ann)
 
+    logger.info("Total unique announcements found: %d", len(unique))
     return unique
 
 
@@ -174,29 +242,14 @@ def extract_date(element) -> Optional[str]:
         return None
 
 
-def format_announcements(announcements: List[Dict], faculty_name: str) -> str:
-    """Format a list of announcements in the exact requested format.
-
+def fetch_last_announcements(faculty_url: str, limit: int = 4) -> List[Dict]:
+    """Fetch last announcements from a faculty.
+    
     Args:
-        announcements: List of announcement dicts from fetch_announcements
-        faculty_name: Arabic name of the faculty
-
+        faculty_url: URL of the faculty page
+        limit: Maximum number of announcements to fetch (default 4)
+        
     Returns:
-        Formatted message string with exact format: العنوان, التاريخ, الرابط
+        List of dicts with 'title', 'date', 'pdf'
     """
-    if not announcements:
-        return f"📭 لم نجد إعلانات في {faculty_name}\n\nحاول لاحقاً."
-
-    msg = f"📢 أحدث الإعلانات من {faculty_name}\n"
-    msg += "=" * 50 + "\n\n"
-
-    for i, ann in enumerate(announcements, 1):
-        msg += f"📌 الإعلان #{i}\n"
-        msg += f"العنوان: {ann['title']}\n"
-        if ann.get("date"):
-            msg += f"التاريخ: {ann['date']}\n"
-        if ann.get("link"):
-            msg += f"الرابط: {ann['link']}\n"
-        msg += "\n" + "-" * 50 + "\n\n"
-
-    return msg
+    return fetch_announcements(faculty_url, max_items=limit)
